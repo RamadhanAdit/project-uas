@@ -1,0 +1,8 @@
+streamlit
+opencv-python-headless
+numpy
+scikit-image
+pandas
+matplotlib
+seaborn
+gdown
