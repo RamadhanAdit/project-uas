@@ -1,6 +1,10 @@
 # Dataset (diunduh otomatis dari Google Drive saat aplikasi berjalan)
 Dataset/
 dataset/
+.download_*/
+
+# Streamlit secrets (jangan di-upload)
+.streamlit/secrets.toml
 
 # Virtual environments
 venv/

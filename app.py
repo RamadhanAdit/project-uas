@@ -16,12 +16,13 @@ from core_entropy import (
     analyze_image,
     calibrate_from_train_good,
     compute_thresholds,
+    ensure_dataset_from_gdrive,
     evaluate_alarm,
     evaluate_batch_test,
+    get_gdrive_url,
     list_test_samples,
     load_image_from_bytes,
     load_image_from_path,
-    resolve_dataset_dir,
 )
 
 st.set_page_config(
@@ -81,6 +82,24 @@ MODE_OPTIONS = {
     "Shannon Entropy Saja": "shannon",
     "Max Local Entropy Saja": "max_local",
 }
+
+
+def get_dataset_url() -> str:
+    """URL Google Drive dataset: dari Streamlit secrets (GDRIVE_URL) bila ada, jika tidak default."""
+    try:
+        secret_url = st.secrets.get("GDRIVE_URL", "")
+    except Exception:  # tidak ada file secrets.toml (mis. saat lokal)
+        secret_url = ""
+    return str(secret_url).strip() or get_gdrive_url()
+
+
+@st.cache_resource(show_spinner=False)
+def prepare_dataset(dataset_input: str, gdrive_url: str) -> str:
+    """Unduh dataset sekali per server (di-cache), lalu kembalikan path folder `grid`.
+
+    Jika unduhan gagal, exception tidak di-cache sehingga akan dicoba lagi saat rerun.
+    """
+    return str(ensure_dataset_from_gdrive(gdrive_url, dataset_input))
 
 
 def init_session_state() -> None:
@@ -348,28 +367,41 @@ def render_sidebar() -> tuple[str, float, str]:
         value="Dataset/grid",
         help="Lokasi folder dataset MVTec AD kategori grid (berisi train/good, test, ground_truth).",
     )
-    resolved_dir = resolve_dataset_dir(dataset_input)
-    train_good_exists = (resolved_dir / "train" / "good").exists()
-    test_exists = (resolved_dir / "test").exists()
+    try:
+        with st.spinner(
+            "Menyiapkan dataset dari Google Drive... "
+            "(unduhan pertama bisa memakan waktu beberapa menit)"
+        ):
+            resolved_dir = Path(prepare_dataset(dataset_input, get_dataset_url()))
+    except Exception as exc:
+        st.sidebar.error("Dataset tidak dapat diakses.")
+        st.error(
+            f"**Gagal menyiapkan dataset:** {exc}\n\n"
+            "Periksa: (1) akses Google Drive diatur ke *Anyone with the link*, "
+            "(2) isi folder memuat `train/good` dan `test`, "
+            "(3) jika muncul pesan *Too many users / quota exceeded*, tunggu sebentar "
+            "lalu muat ulang halaman, atau gunakan link file ZIP (lihat README)."
+        )
+        if st.button("🔄 Coba unduh ulang"):
+            st.rerun()
+        st.stop()
 
-    if train_good_exists and test_exists:
-        st.sidebar.caption(f"📁 Folder aktif: `{resolved_dir}`")
-    else:
-        st.sidebar.warning(f"Folder dataset belum lengkap pada: `{resolved_dir}`")
+    train_good_exists = (resolved_dir / "train" / "good").exists()
+    st.sidebar.caption(f"📁 Folder aktif: `{resolved_dir}`")
 
     if st.sidebar.button(
         "Kalibrasi Threshold dari Data Train (Good)",
         type="primary",
         width="stretch",
     ):
-        run_calibration(dataset_input, show_progress=True)
+        run_calibration(str(resolved_dir), show_progress=True)
 
     # Auto-calibrate once on initial load (or if calibration schema was updated)
     if (
         st.session_state.calibration is None
         or "max_local_entropy" not in st.session_state.calibration
     ) and train_good_exists:
-        run_calibration(dataset_input, show_progress=True)
+        run_calibration(str(resolved_dir), show_progress=True)
 
     k_val = st.sidebar.slider(
         "Sensitivitas Threshold (k)",

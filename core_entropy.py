@@ -8,8 +8,13 @@ otomatis dari data `train/good`, serta evaluasi batch pada folder `test/`.
 
 from __future__ import annotations
 
+import inspect
+import os
 from pathlib import Path
+import re
 import shutil
+import tempfile
+import zipfile
 from typing import Any, Callable, Optional
 
 import cv2
@@ -23,9 +28,24 @@ IMAGE_EXTENSIONS = {".png", ".jpg", ".jpeg", ".bmp", ".tif", ".tiff"}
 GLCM_ANGLES = [0.0, np.pi / 4.0, np.pi / 2.0, 3.0 * np.pi / 4.0]
 
 
-DEFAULT_GDRIVE_FOLDER_URL = (
+# Folder dataset publik di Google Drive. Bisa diganti tanpa mengubah kode lewat
+# environment variable / Streamlit secret bernama GDRIVE_URL.
+# Boleh berupa link FOLDER (.../drive/folders/<id>) atau link FILE ZIP (.../file/d/<id>/view).
+DEFAULT_GDRIVE_URL = (
     "https://drive.google.com/drive/folders/1gIj9eoyaPwA-5SMlSttzxAfBxWJiJGfd?usp=sharing"
 )
+# Kompatibilitas dengan kode lama.
+DEFAULT_GDRIVE_FOLDER_URL = DEFAULT_GDRIVE_URL
+
+# Folder proyek (lokasi file ini). Dipakai agar path relatif seperti "Dataset/grid"
+# tetap benar meskipun Streamlit dijalankan dari working directory lain.
+PROJECT_DIR = Path(__file__).resolve().parent
+DEFAULT_DATASET_DIR = PROJECT_DIR / "Dataset" / "grid"
+
+
+def get_gdrive_url() -> str:
+    """Ambil URL Google Drive dari env var GDRIVE_URL, atau pakai default."""
+    return os.environ.get("GDRIVE_URL", "").strip() or DEFAULT_GDRIVE_URL
 
 
 def _is_valid_grid_dir(path: Path) -> bool:
@@ -33,88 +53,156 @@ def _is_valid_grid_dir(path: Path) -> bool:
     return (path / "train" / "good").is_dir() and (path / "test").is_dir()
 
 
-def _normalize_downloaded_dataset(target_path: Path) -> None:
-    """Flatten nested subfolder structures (e.g. Dataset/grid/grid/...) into target_path."""
-    if _is_valid_grid_dir(target_path):
-        return
-
+def _find_grid_root(search_dir: Path) -> Optional[Path]:
+    """Cari folder (paling dangkal) yang berisi `train/good` dan `test`."""
+    if _is_valid_grid_dir(search_dir):
+        return search_dir
     candidates = [
         p.parent
-        for p in sorted(target_path.rglob("train"))
-        if p.is_dir() and (p / "good").is_dir() and (p.parent / "test").is_dir()
+        for p in search_dir.rglob("train")
+        if p.is_dir()
+        and "__MACOSX" not in p.parts
+        and (p / "good").is_dir()
+        and (p.parent / "test").is_dir()
     ]
     if not candidates:
+        return None
+    return min(candidates, key=lambda p: len(p.parts))
+
+
+def _extract_drive_id(url: str) -> Optional[str]:
+    """Ambil ID file/folder dari berbagai format link Google Drive."""
+    for pattern in (r"/folders/([\w-]+)", r"/file/d/([\w-]+)", r"[?&]id=([\w-]+)"):
+        match = re.search(pattern, url)
+        if match:
+            return match.group(1)
+    if re.fullmatch(r"[\w-]{20,}", url):
+        return url
+    return None
+
+
+def _call_with_supported_kwargs(func: Callable, **kwargs: Any) -> Any:
+    """Panggil fungsi gdown hanya dengan argumen yang didukung versi terpasang.
+
+    gdown 6.x menghapus beberapa argumen (mis. `remaining_ok`, `fuzzy`) sehingga
+    pemanggilan dengan argumen lama memicu TypeError.
+    """
+    params = inspect.signature(func).parameters
+    accepts_any = any(p.kind is inspect.Parameter.VAR_KEYWORD for p in params.values())
+    supported = kwargs if accepts_any else {k: v for k, v in kwargs.items() if k in params}
+    return func(**supported)
+
+
+def _download_from_gdrive(url: str, download_dir: Path) -> None:
+    """Unduh isi folder Google Drive, atau satu file ZIP lalu ekstrak, ke download_dir."""
+    import gdown
+
+    drive_id = _extract_drive_id(url)
+    if drive_id is None:
+        raise ValueError(f"Link Google Drive tidak dikenali: {url}")
+
+    if "/folders/" in url:
+        result = _call_with_supported_kwargs(
+            gdown.download_folder,
+            id=drive_id,
+            output=str(download_dir),
+            quiet=False,
+            use_cookies=False,
+            remaining_ok=True,  # hanya dipakai jika gdown < 6
+            retries=3,  # hanya dipakai jika gdown >= 6
+        )
+        if not result:
+            raise RuntimeError(
+                "Gagal mengunduh folder Google Drive. Pastikan akses folder diatur ke "
+                "'Anyone with the link' (Siapa saja yang memiliki link)."
+            )
         return
 
-    nested_root = min(candidates, key=lambda p: len(p.parts))
-    if nested_root == target_path:
-        return
-
-    for child in list(nested_root.iterdir()):
-        dest_child = target_path / child.name
-        if dest_child.exists():
-            if dest_child.is_dir():
-                shutil.rmtree(dest_child)
-            else:
-                dest_child.unlink()
-        shutil.move(str(child), str(dest_child))
-
-    # Remove empty intermediate directories created by nested folder download
-    curr = nested_root
-    while curr != target_path and curr.exists():
-        parent = curr.parent
-        try:
-            curr.rmdir()
-        except OSError:
-            break
-        curr = parent
+    # Link berupa file tunggal: diasumsikan ZIP berisi dataset.
+    zip_path = download_dir / "dataset.zip"
+    result = _call_with_supported_kwargs(
+        gdown.download,
+        id=drive_id,
+        output=str(zip_path),
+        quiet=False,
+        use_cookies=False,
+        retries=3,
+    )
+    if not result or not zip_path.exists():
+        raise RuntimeError(
+            "Gagal mengunduh file ZIP dari Google Drive. Pastikan akses file diatur ke "
+            "'Anyone with the link'."
+        )
+    if not zipfile.is_zipfile(zip_path):
+        raise RuntimeError("File yang diunduh dari Google Drive bukan file ZIP yang valid.")
+    with zipfile.ZipFile(zip_path) as zf:
+        zf.extractall(download_dir)
+    zip_path.unlink()
 
 
 def ensure_dataset_from_gdrive(
-    folder_url: str = DEFAULT_GDRIVE_FOLDER_URL,
-    target_dir: str | Path = "Dataset/grid",
+    folder_url: Optional[str] = None,
+    target_dir: str | Path = DEFAULT_DATASET_DIR,
 ) -> Path:
-    """Download MVTec `grid` dataset from public Google Drive folder if missing."""
-    target_path = Path(target_dir)
+    """Pastikan dataset MVTec `grid` ada di target_dir; unduh dari Google Drive bila belum.
+
+    Unduhan dilakukan ke folder sementara dulu, lalu dipindahkan ke target_dir hanya
+    jika strukturnya lengkap (berisi `train/good` dan `test`). Dengan begitu unduhan
+    yang gagal di tengah jalan tidak meninggalkan folder setengah jadi.
+    """
+    target_path = resolve_dataset_dir(target_dir)
     if _is_valid_grid_dir(target_path):
         return target_path
 
-    alt_parts = list(target_path.parts)
-    if alt_parts and alt_parts[0].lower() == "dataset":
-        for first_part in ("Dataset", "dataset"):
-            alt_path = Path(first_part, *alt_parts[1:])
-            if _is_valid_grid_dir(alt_path):
-                return alt_path
+    url = folder_url or get_gdrive_url()
+    target_path.parent.mkdir(parents=True, exist_ok=True)
 
-    import gdown
+    with tempfile.TemporaryDirectory(dir=target_path.parent, prefix=".download_") as tmp:
+        tmp_dir = Path(tmp)
+        _download_from_gdrive(url, tmp_dir)
 
-    target_path.mkdir(parents=True, exist_ok=True)
-    gdown.download_folder(
-        url=folder_url,
-        output=str(target_path),
-        quiet=False,
-        use_cookies=False,
-        remaining_ok=True,
-    )
-    _normalize_downloaded_dataset(target_path)
+        grid_root = _find_grid_root(tmp_dir)
+        if grid_root is None:
+            found = sorted(
+                str(p.relative_to(tmp_dir)) for p in tmp_dir.rglob("*") if p.is_dir()
+            )[:15]
+            raise FileNotFoundError(
+                "Dataset berhasil diunduh, tetapi tidak ditemukan folder yang berisi "
+                "`train/good` dan `test`. Folder yang ditemukan: "
+                + (", ".join(found) if found else "(kosong)")
+            )
+
+        # Folder target yang ada sekarang tidak lengkap (sudah dicek di atas), ganti.
+        if target_path.exists():
+            shutil.rmtree(target_path)
+        shutil.move(str(grid_root), str(target_path))
+
     return target_path
 
 
 def resolve_dataset_dir(dataset_path: str | Path) -> Path:
-    """Ensure dataset is downloaded from Google Drive and resolve Dataset/grid path."""
-    ensure_dataset_from_gdrive()
+    """Ubah path dataset menjadi path absolut (tanpa mengunduh apa pun).
 
-    candidate = Path(dataset_path)
-    if candidate.exists():
+    Path relatif dicari relatif terhadap working directory lalu folder proyek, dan
+    mencoba variasi huruf besar/kecil `Dataset` / `dataset`.
+    """
+    candidate = Path(dataset_path).expanduser()
+    if candidate.is_absolute():
         return candidate
 
-    alt_parts = list(candidate.parts)
-    if alt_parts and alt_parts[0].lower() == "dataset":
-        for first_part in ("Dataset", "dataset"):
-            alt_candidate = Path(first_part, *alt_parts[1:])
-            if alt_candidate.exists():
-                return alt_candidate
-    return candidate
+    bases = [Path.cwd(), PROJECT_DIR]
+    variants = [candidate]
+    parts = list(candidate.parts)
+    if parts and parts[0].lower() == "dataset":
+        variants += [Path(first, *parts[1:]) for first in ("Dataset", "dataset")]
+
+    for base in bases:
+        for variant in variants:
+            full = (base / variant).resolve()
+            if full.exists():
+                return full
+    # Belum ada: arahkan ke dalam folder proyek (lokasi unduhan).
+    return (PROJECT_DIR / candidate).resolve()
 
 
 def load_image_from_path(image_path: str | Path) -> tuple[np.ndarray, np.ndarray]:
