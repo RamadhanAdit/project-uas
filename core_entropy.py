@@ -13,6 +13,7 @@ import os
 from pathlib import Path
 import re
 import shutil
+import time
 import tempfile
 import zipfile
 from typing import Any, Callable, Optional
@@ -42,6 +43,13 @@ DEFAULT_GDRIVE_FOLDER_URL = DEFAULT_GDRIVE_URL
 PROJECT_DIR = Path(__file__).resolve().parent
 DEFAULT_DATASET_DIR = PROJECT_DIR / "Dataset" / "grid"
 
+<<<<<<< HEAD
+# Percobaan ulang unduhan folder saat dibatasi Google Drive.
+FOLDER_DOWNLOAD_ATTEMPTS = 3
+FOLDER_RETRY_DELAY_SEC = 20
+
+=======
+>>>>>>> 666113e908e357d46879188e0e939e985fa55065
 
 def get_gdrive_url() -> str:
     """Ambil URL Google Drive dari env var GDRIVE_URL, atau pakai default."""
@@ -68,6 +76,76 @@ def _find_grid_root(search_dir: Path) -> Optional[Path]:
     if not candidates:
         return None
     return min(candidates, key=lambda p: len(p.parts))
+<<<<<<< HEAD
+
+
+def _extract_drive_id(url: str) -> Optional[str]:
+    """Ambil ID file/folder dari berbagai format link Google Drive."""
+    for pattern in (r"/folders/([\w-]+)", r"/file/d/([\w-]+)", r"[?&]id=([\w-]+)"):
+        match = re.search(pattern, url)
+        if match:
+            return match.group(1)
+    if re.fullmatch(r"[\w-]{20,}", url):
+        return url
+    return None
+
+
+def _call_with_supported_kwargs(func: Callable, **kwargs: Any) -> Any:
+    """Panggil fungsi gdown hanya dengan argumen yang didukung versi terpasang.
+
+    gdown 6.x menghapus beberapa argumen (mis. `remaining_ok`, `fuzzy`) sehingga
+    pemanggilan dengan argumen lama memicu TypeError.
+    """
+    params = inspect.signature(func).parameters
+    accepts_any = any(p.kind is inspect.Parameter.VAR_KEYWORD for p in params.values())
+    supported = kwargs if accepts_any else {k: v for k, v in kwargs.items() if k in params}
+    return func(**supported)
+
+
+def _download_from_gdrive(url: str, download_dir: Path) -> None:
+    """Unduh isi folder Google Drive, atau satu file ZIP lalu ekstrak, ke download_dir."""
+    import gdown
+
+    drive_id = _extract_drive_id(url)
+    if drive_id is None:
+        raise ValueError(f"Link Google Drive tidak dikenali: {url}")
+
+    if "/folders/" in url:
+        # Google Drive membatasi banyaknya unduhan file satu per satu dari IP yang sama
+        # (pesan gdown: "Cannot retrieve the public link ... or have had many accesses").
+        # Karena itu: file yang sudah selesai dilewati (resume) dan file yang gagal
+        # dicoba lagi setelah jeda.
+        last_error: Optional[Exception] = None
+        for attempt in range(1, FOLDER_DOWNLOAD_ATTEMPTS + 1):
+            try:
+                result = _call_with_supported_kwargs(
+                    gdown.download_folder,
+                    id=drive_id,
+                    output=str(download_dir),
+                    quiet=False,
+                    use_cookies=False,
+                    remaining_ok=True,  # hanya dipakai jika gdown < 6
+                    resume=True,  # lewati file yang sudah terunduh
+                    retries=3,  # hanya dipakai jika gdown >= 6
+                )
+                if result:
+                    return
+                last_error = RuntimeError("gdown tidak mengembalikan file apa pun.")
+            except Exception as exc:  # gdown.exceptions.DownloadError, dll.
+                last_error = exc
+            if attempt < FOLDER_DOWNLOAD_ATTEMPTS:
+                time.sleep(FOLDER_RETRY_DELAY_SEC * attempt)
+
+        n_done = sum(1 for p in download_dir.rglob("*") if p.is_file())
+        raise RuntimeError(
+            f"Google Drive membatasi unduhan (sudah {n_done} file terunduh, sisanya gagal). "
+            "File yang sudah terunduh disimpan, jadi klik 'Coba unduh ulang' beberapa menit "
+            "lagi untuk melanjutkan. Solusi permanen: unggah dataset sebagai SATU file ZIP "
+            "dan pakai link file tersebut (lihat README). "
+            f"Detail: {str(last_error)[:300]}"
+        )
+
+=======
 
 
 def _extract_drive_id(url: str) -> Optional[str]:
@@ -118,6 +196,7 @@ def _download_from_gdrive(url: str, download_dir: Path) -> None:
             )
         return
 
+>>>>>>> 666113e908e357d46879188e0e939e985fa55065
     # Link berupa file tunggal: diasumsikan ZIP berisi dataset.
     zip_path = download_dir / "dataset.zip"
     result = _call_with_supported_kwargs(
@@ -146,9 +225,14 @@ def ensure_dataset_from_gdrive(
 ) -> Path:
     """Pastikan dataset MVTec `grid` ada di target_dir; unduh dari Google Drive bila belum.
 
+<<<<<<< HEAD
+    Unduhan dilakukan ke folder staging dulu, lalu dipindahkan ke target_dir hanya
+    jika seluruh file berhasil diunduh dan strukturnya lengkap.
+=======
     Unduhan dilakukan ke folder sementara dulu, lalu dipindahkan ke target_dir hanya
     jika strukturnya lengkap (berisi `train/good` dan `test`). Dengan begitu unduhan
     yang gagal di tengah jalan tidak meninggalkan folder setengah jadi.
+>>>>>>> 666113e908e357d46879188e0e939e985fa55065
     """
     target_path = resolve_dataset_dir(target_dir)
     if _is_valid_grid_dir(target_path):
@@ -157,6 +241,31 @@ def ensure_dataset_from_gdrive(
     url = folder_url or get_gdrive_url()
     target_path.parent.mkdir(parents=True, exist_ok=True)
 
+<<<<<<< HEAD
+    # Folder staging TIDAK dihapus saat gagal, supaya percobaan berikutnya hanya
+    # mengunduh file yang belum ada (tidak mulai dari nol).
+    staging_dir = target_path.parent / f".download_{target_path.name}"
+    staging_dir.mkdir(parents=True, exist_ok=True)
+    _download_from_gdrive(url, staging_dir)
+
+    grid_root = _find_grid_root(staging_dir)
+    if grid_root is None:
+        found = sorted(
+            str(p.relative_to(staging_dir)) for p in staging_dir.rglob("*") if p.is_dir()
+        )[:15]
+        shutil.rmtree(staging_dir, ignore_errors=True)
+        raise FileNotFoundError(
+            "Dataset berhasil diunduh, tetapi tidak ditemukan folder yang berisi "
+            "`train/good` dan `test`. Folder yang ditemukan: "
+            + (", ".join(found) if found else "(kosong)")
+        )
+
+    # Folder target yang ada sekarang tidak lengkap (sudah dicek di atas), ganti.
+    if target_path.exists():
+        shutil.rmtree(target_path)
+    shutil.move(str(grid_root), str(target_path))
+    shutil.rmtree(staging_dir, ignore_errors=True)
+=======
     with tempfile.TemporaryDirectory(dir=target_path.parent, prefix=".download_") as tmp:
         tmp_dir = Path(tmp)
         _download_from_gdrive(url, tmp_dir)
@@ -176,6 +285,7 @@ def ensure_dataset_from_gdrive(
         if target_path.exists():
             shutil.rmtree(target_path)
         shutil.move(str(grid_root), str(target_path))
+>>>>>>> 666113e908e357d46879188e0e939e985fa55065
 
     return target_path
 
